@@ -3,82 +3,90 @@ import requests
 from bs4 import BeautifulSoup
 from datetime import datetime
 
-# --- 세션 상태 초기화 ---
-if 'ticker' not in st.session_state:
-    st.session_state.ticker = "005380"
-if 'fixed_price' not in st.session_state:
-    st.session_state.fixed_price = 549000
-if 'base_date' not in st.session_state:
-    st.session_state.base_date = datetime(2026, 1, 21)
-if 'base_kospi' not in st.session_state:
-    st.session_state.base_kospi = 4952.53
+# --- 1. 세션 상태 초기화 (입력값 고정) ---
+if 'ticker' not in st.session_state: st.session_state.ticker = "005380"
+if 'fixed_price' not in st.session_state: st.session_state.fixed_price = 549000
+if 'base_date' not in st.session_state: st.session_state.base_date = datetime(2026, 1, 21).date()
 
-# --- 데이터 추출 함수 (타임아웃 및 오류 처리 강화) ---
-def get_realtime_data(ticker_code):
+# --- 2. 데이터 추출 함수 (최대한 가볍게 수정) ---
+def get_naver_html(url):
     try:
-        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'}
-        
-        # 1. 주식 가격 가져오기 (5초 내 응답 없으면 중단)
-        stock_url = f"https://finance.naver.com/item/main.naver?code={ticker_code}"
-        stock_res = requests.get(stock_url, headers=headers, timeout=5)
-        stock_soup = BeautifulSoup(stock_res.text, 'html.parser')
-        price_tag = stock_soup.select_one(".today .no_today .blind")
-        
-        if not price_tag:
-            return "주식 코드를 찾을 수 없습니다.", None
-        current_price = int(price_tag.text.replace(",", ""))
+        # 타임아웃을 2초로 줄여 무한 대기를 원천 차단
+        res = requests.get(url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=2)
+        res.raise_for_status()
+        return BeautifulSoup(res.text, 'html.parser')
+    except:
+        return None
 
-        # 2. 코스피 지수 가져오기
-        kospi_url = "https://finance.naver.com/sise/sise_index.naver?code=KOSPI"
-        kospi_res = requests.get(kospi_url, headers=headers, timeout=5)
-        kospi_soup = BeautifulSoup(kospi_res.text, 'html.parser')
-        kospi_tag = kospi_soup.select_one("#now_value")
-        
-        if not kospi_tag:
-            return "코스피 지수를 가져올 수 없습니다.", None
-        current_kospi = float(kospi_tag.text.replace(",", ""))
-        
-        return current_price, current_kospi
-    except requests.exceptions.Timeout:
-        return "네트워크 연결 시간이 초과되었습니다 (학교 방화벽 확인 필요)", None
-    except Exception as e:
-        return f"오류 발생: {str(e)}", None
+def fetch_all_data(ticker, target_date):
+    # 1) 과거 코스피 종가 (네이버 금융 일별 시세)
+    base_k = None
+    soup = get_naver_html(f"https://finance.naver.com/sise/sise_index_day.naver?code=KOSPI&page=1")
+    if soup:
+        d_str = target_date.strftime('%Y%m%d')
+        rows = soup.select('table.type_1 tr')
+        for r in rows:
+            dt = r.select_one('td.date')
+            if dt and dt.text.strip().replace('.', '') == d_str:
+                base_k = float(r.select_one('td.number_1').text.replace(',', ''))
+                break
+        if not base_k and soup.select_one('td.number_1'): # 날짜 못찾으면 최신값
+            base_k = float(soup.select_one('td.number_1').text.replace(',', ''))
 
-# --- UI 구성 ---
-st.set_page_config(page_title="주식 비교 관리기", layout="wide")
-st.title("🚀 실시간 주식 vs 시장 수익률 비교")
+    # 2) 현재 주가 및 시간외 가격
+    curr_p, over_p = None, None
+    soup = get_naver_html(f"https://finance.naver.com/item/main.naver?code={ticker}")
+    if soup:
+        curr_p = int(soup.select_one(".today .no_today .blind").text.replace(",", ""))
+        ot_tag = soup.select_one(".no_overtime .blind")
+        if ot_tag: over_p = int(ot_tag.text.replace(",", ""))
+
+    # 3) 현재 코스피 지수
+    curr_k = None
+    soup = get_naver_html("https://finance.naver.com/sise/sise_index.naver?code=KOSPI")
+    if soup:
+        curr_k = float(soup.select_one("#now_value").text.replace(",", ""))
+        
+    return base_k, curr_p, over_p, curr_k
+
+# --- 3. UI 구성 (요청하신 문구로 100% 반영) ---
+st.set_page_config(page_title="주식 계산기", layout="wide")
+st.title("📈 주식 계산기") # 제목 수정
 
 with st.sidebar:
-    st.header("⚙️ 설정")
-    st.session_state.ticker = st.text_input("종목 코드", value=st.session_state.ticker)
-    st.session_state.fixed_price = st.number_input("나의 고정 기준가", value=st.session_state.fixed_price)
-    st.session_state.base_date = st.date_input("코스피 기준일", value=st.session_state.base_date)
-    st.session_state.base_kospi = st.number_input("기준일 지수", value=st.session_state.base_kospi)
+    st.header("⚙️ 기준 설정")
+    # 요청하신 대로 '주식코드', '코스피 기준날짜'로 명칭 변경
+    st.session_state.ticker = st.text_input("주식코드", value=st.session_state.ticker)
+    st.session_state.fixed_price = st.number_input("나의 고정 기준가 (원)", value=st.session_state.fixed_price)
+    st.session_state.base_date = st.date_input("코스피 기준날짜", value=st.session_state.base_date)
+    st.divider()
+    st.caption("분석 버튼을 누르면 실시간 데이터를 가져옵니다.")
 
-# 버튼 클릭 시 로직
-if st.button("📊 분석 및 업데이트"):
-    status_text = st.empty() # 진행 상태를 표시할 빈 공간
-    status_text.info("🔍 데이터를 불러오는 중입니다...")
+# --- 4. 분석 실행 ---
+if st.button("🔍 현재가 불러오기 및 비교 분석"):
+    status = st.empty()
+    status.info("🔄 데이터를 불러오는 중입니다... (3초 이상 걸리면 학교 보안망 차단일 수 있습니다)")
     
-    curr_price, curr_kospi = get_realtime_data(st.session_state.ticker)
+    base_k, curr_p, over_p, curr_k = fetch_all_data(st.session_state.ticker, st.session_state.base_date)
     
-    # 결과가 숫자인지 확인 (오류 메시지가 아니면)
-    if isinstance(curr_price, int) and isinstance(curr_kospi, float):
-        status_text.empty() # 진행중 메시지 삭제
+    if base_k and curr_p and curr_k:
+        status.empty() # 로딩 메시지 제거
         
-        # 수익률 계산 및 화면 출력 (기존과 동일)
-        stock_perf = (curr_price - st.session_state.fixed_price) / st.session_state.fixed_price * 100
-        market_perf = (curr_kospi - st.session_state.base_kospi) / st.session_state.base_kospi * 100
-        diff = stock_perf - market_perf
+        # 수익률 계산
+        s_perf = (curr_p - st.session_state.fixed_price) / st.session_state.fixed_price * 100
+        m_perf = (curr_k - base_k) / base_k * 100
+        diff = s_perf - m_perf
 
-        col1, col2 = st.columns(2)
-        col1.metric("현재가", f"{curr_price:,}원", f"{stock_perf:.2f}%")
-        col2.metric("코스피", f"{curr_kospi:,.2f}", f"{market_perf:.2f}%")
-        
+        c1, c2, c3 = st.columns(3)
+        with c1: st.metric("정규장 현재가", f"{curr_p:,}원", f"{s_perf:.2f}%")
+        with c2: 
+            if over_p: st.metric("시간외 단일가", f"{over_p:,}원", f"{((over_p-curr_p)/curr_p*100):.2f}%")
+            else: st.write("시간외 데이터 없음")
+        with c3: st.metric("현재 코스피 지수", f"{curr_k:,.2f}", f"{m_perf:.2f}%")
+
         st.divider()
-        st.subheader(f"시장 대비 성적: {diff:+.2f}%p")
-        if diff >= 0: st.success("잘 방어하고 있습니다!")
-        else: st.warning("시장보다 더 하락했습니다.")
+        st.subheader(f"⚖️ 시장 대비 수익률 차이: {diff:+.2f}%p")
+        if diff >= 0: st.success(f"현재 시장보다 **{diff:.2f}%p** 높은 성과를 내고 있습니다! 💪")
+        else: st.warning(f"현재 시장보다 **{abs(diff):.2f}%p** 하락 중입니다. 힘내세요! ⚠️")
     else:
-        # 오류 발생 시 메시지 출력
-        status_text.error(curr_price)
+        status.error("❌ 데이터를 가져오지 못했습니다. 학교 인터넷이 아닌 스마트폰 핫스팟으로 다시 시도해 보세요.")
