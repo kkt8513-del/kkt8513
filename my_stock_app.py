@@ -1,74 +1,84 @@
 import streamlit as st
-import yfinance as yf
-import pandas as pd
+import requests
+from bs4 import BeautifulSoup
 from datetime import datetime
 
-# 앱 설정 및 제목
-st.set_page_config(page_title="주식/코스피 비교 관리기", layout="wide")
-st.title("📊 주식 vs 코스피 상대 수익률 비교")
+# --- 세션 상태 초기화 ---
+if 'ticker' not in st.session_state:
+    st.session_state.ticker = "005380"
+if 'fixed_price' not in st.session_state:
+    st.session_state.fixed_price = 549000
+if 'base_date' not in st.session_state:
+    st.session_state.base_date = datetime(2026, 1, 21)
+if 'base_kospi' not in st.session_state:
+    st.session_state.base_kospi = 4952.53
 
-# 1. 왼쪽 사이드바 설정 영역
+# --- 데이터 추출 함수 (타임아웃 및 오류 처리 강화) ---
+def get_realtime_data(ticker_code):
+    try:
+        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'}
+        
+        # 1. 주식 가격 가져오기 (5초 내 응답 없으면 중단)
+        stock_url = f"https://finance.naver.com/item/main.naver?code={ticker_code}"
+        stock_res = requests.get(stock_url, headers=headers, timeout=5)
+        stock_soup = BeautifulSoup(stock_res.text, 'html.parser')
+        price_tag = stock_soup.select_one(".today .no_today .blind")
+        
+        if not price_tag:
+            return "주식 코드를 찾을 수 없습니다.", None
+        current_price = int(price_tag.text.replace(",", ""))
+
+        # 2. 코스피 지수 가져오기
+        kospi_url = "https://finance.naver.com/sise/sise_index.naver?code=KOSPI"
+        kospi_res = requests.get(kospi_url, headers=headers, timeout=5)
+        kospi_soup = BeautifulSoup(kospi_res.text, 'html.parser')
+        kospi_tag = kospi_soup.select_one("#now_value")
+        
+        if not kospi_tag:
+            return "코스피 지수를 가져올 수 없습니다.", None
+        current_kospi = float(kospi_tag.text.replace(",", ""))
+        
+        return current_price, current_kospi
+    except requests.exceptions.Timeout:
+        return "네트워크 연결 시간이 초과되었습니다 (학교 방화벽 확인 필요)", None
+    except Exception as e:
+        return f"오류 발생: {str(e)}", None
+
+# --- UI 구성 ---
+st.set_page_config(page_title="주식 비교 관리기", layout="wide")
+st.title("🚀 실시간 주식 vs 시장 수익률 비교")
+
 with st.sidebar:
-    st.header("⚙️ 기준 설정")
-    ticker = st.text_input("종목 코드 입력", "005930.KS")
-    # 사용자님이 원하는 '고정 기준가' (이 금액은 변하지 않습니다)
-    fixed_price = st.number_input("나의 고정 기준가 (원)", min_value=0, value=70000)
-    # 코스피 지수의 0% 기준점이 될 날짜
-    base_date = st.date_input("코스피 지수 기준일", datetime(2024, 1, 2))
+    st.header("⚙️ 설정")
+    st.session_state.ticker = st.text_input("종목 코드", value=st.session_state.ticker)
+    st.session_state.fixed_price = st.number_input("나의 고정 기준가", value=st.session_state.fixed_price)
+    st.session_state.base_date = st.date_input("코스피 기준일", value=st.session_state.base_date)
+    st.session_state.base_kospi = st.number_input("기준일 지수", value=st.session_state.base_kospi)
 
-if st.button("🔍 현재가 불러오기 및 비교 분석"):
-    with st.spinner('실시간 데이터를 불러오는 중...'):
-        # 주식 및 코스피 데이터 가져오기
-        stock = yf.Ticker(ticker)
-        stock_hist = stock.history(period="1d")
+# 버튼 클릭 시 로직
+if st.button("📊 분석 및 업데이트"):
+    status_text = st.empty() # 진행 상태를 표시할 빈 공간
+    status_text.info("🔍 데이터를 불러오는 중입니다...")
+    
+    curr_price, curr_kospi = get_realtime_data(st.session_state.ticker)
+    
+    # 결과가 숫자인지 확인 (오류 메시지가 아니면)
+    if isinstance(curr_price, int) and isinstance(curr_kospi, float):
+        status_text.empty() # 진행중 메시지 삭제
         
-        kospi = yf.Ticker("^KS11")
-        kospi_hist = kospi.history(start=base_date)
+        # 수익률 계산 및 화면 출력 (기존과 동일)
+        stock_perf = (curr_price - st.session_state.fixed_price) / st.session_state.fixed_price * 100
+        market_perf = (curr_kospi - st.session_state.base_kospi) / st.session_state.base_kospi * 100
+        diff = stock_perf - market_perf
+
+        col1, col2 = st.columns(2)
+        col1.metric("현재가", f"{curr_price:,}원", f"{stock_perf:.2f}%")
+        col2.metric("코스피", f"{curr_kospi:,.2f}", f"{market_perf:.2f}%")
         
-        if stock_hist.empty or kospi_hist.empty:
-            st.error("데이터를 가져오지 못했습니다. 종목 코드나 날짜를 확인해 주세요.")
-        else:
-            # 2. 데이터 추출
-            current_stock_price = stock_hist['Close'].iloc[-1] # 현재 주식 가격
-            base_kospi_val = kospi_hist['Close'].iloc[0]      # 기준일 코스피 지수
-            current_kospi_val = kospi_hist['Close'].iloc[-1]  # 현재 코스피 지수
-            
-            # 3. 변동률 계산
-            # 내 주식 변동률: (현재가 - 고정가) / 고정가
-            stock_perf = (current_stock_price - fixed_price) / fixed_price * 100
-            # 코스피 변동률: (현재지수 - 기준일지수) / 기준일지수
-            market_perf = (current_kospi_val - base_kospi_val) / base_kospi_val * 100
-            # 상대적 차이 (손절 기준)
-            diff = stock_perf - market_perf
-
-            # 4. 화면 표시 (결과 리포트)
-            st.divider()
-            
-            # 주식 변동 현황
-            st.subheader("1️⃣ 내 주식 변동 현황")
-            col1, col2, col3 = st.columns(3)
-            col1.metric("나의 고정 기준가", f"{fixed_price:,.0f}원")
-            col2.metric("현재 주식 가격", f"{current_stock_price:,.0f}원")
-            col3.metric("고정가 대비 변동", f"{stock_perf:.2f}%", delta=f"{stock_perf:.2f}%")
-            
-            # 코스피 변동 현황
-            st.subheader("2️⃣ 코스피 지수 변동 현황")
-            col4, col5, col6 = st.columns(3)
-            col4.metric(f"기준일({base_date}) 지수", f"{base_kospi_val:,.2f}")
-            col5.metric("현재 코스피 지수", f"{current_kospi_val:,.2f}")
-            col6.metric("지수 변동률", f"{market_perf:.2f}%", delta=f"{market_perf:.2f}%")
-            
-            st.divider()
-
-            # 최종 분석 결과
-            st.subheader("3️⃣ 최종 비교 분석 및 알림")
-            
-            # 지수 대비 하락폭이 크면 빨간색 delta 표시
-            st.metric("코스피 지수 대비 상대 수익률", f"{diff:.2f}%p", 
-                      delta=f"{diff:.2f}%p", delta_color="inverse")
-
-            if diff <= -10:
-                st.error(f"🚨 [손절 권고] 지수보다 {abs(diff):.2f}%p 더 많이 하락한 상태입니다!")
-                st.write(f"현재 주식은 {stock_perf:.1f}% 변한 반면, 코스피는 {market_perf:.1f}% 변했습니다.")
-            else:
-                st.success(f"✅ [보유 가능] 지수 대비 변동폭이 아직 {diff:.2f}%p로 안정권입니다.")
+        st.divider()
+        st.subheader(f"시장 대비 성적: {diff:+.2f}%p")
+        if diff >= 0: st.success("잘 방어하고 있습니다!")
+        else: st.warning("시장보다 더 하락했습니다.")
+    else:
+        # 오류 발생 시 메시지 출력
+        status_text.error(curr_price)
